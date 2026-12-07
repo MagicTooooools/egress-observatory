@@ -34,7 +34,7 @@
 
 ## 前端、本机服务与扩展
 
-- 修改浏览器模块后沿引用链更新 `?v=`；入口是 `index.html` 的 CSS 和 `src/main.js`。
+- 模块缓存版本集中在 `index.html`：改了哪个模块，就更新 import map 里它的 `?v=`（`src/main.js` 在其 `<script>` 标签，CSS 在 `<link>`）；模块之间的 `import` 不带 `?v=`。
 - `browser-helper/` 的 `page-extract.js`、`page-providers.js`、`util.js` 与 `src/` 同名文件保持一致。
 - 扩展改动升级 manifest 版本并运行 `python browser-helper/pack.py`；保留旧离线 ZIP。源码和 ZIP 完成后仍需区分浏览器实际安装版本与商店上架状态。
 - 保持来源消息校验、目标核对、会话隔离、取消与临时标签清理；CAPTCHA 保留人工入口。
@@ -44,7 +44,7 @@
 - 代码、公开讨论和证据使用文档保留 IP；截图和导出先隐藏真实地址。密钥、Cookie、授权头、订阅链接与原始查询者标识不进入日志、报告或提交。
 - `config.js` 仅存公开配置；浏览器自带 key 仅发送给对应提供方。安全问题通过仓库私密漏洞报告提交。
 - GitHub Actions 默认只读，写权限按 job 分配。PR 标题、正文和代码均视为输入，禁止直接插入 shell；写权限工作流只执行可信默认分支代码。
-- OpenAI 审查固定使用工作流中的 `gpt-6-astra` / `medium`，只做静态审查；凭据只在审查 job 使用，发布 job 单独运行。只发布匹配当前 PR head 的报告。
+- Claude 审查固定使用工作流中的 `claude-opus-5-5` / `high`，只做静态审查；凭据只在审查 job 使用，发布 job 单独运行。只发布匹配当前 PR head 的报告。
 - 发布使用明确的 commit 和版本；自动化生成 draft Release，正式发布、商店提交和线上后端变更以当前任务的授权范围为准。
 - 扩展 Release 的自定义附件仅为离线、Chrome、Firefox 三个 ZIP，不生成或上传 `SHA256SUMS` 等校验文件。
 - Pages 使用 `.github/workflows/deploy-page.yml`，仅保留 `workflow_dispatch`。只有用户主动要求运行部署时才触发；合并、push、PR 和定时任务均不部署，本次配置与普通开发的运行观察也不授权部署。

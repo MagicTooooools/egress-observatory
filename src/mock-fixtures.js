@@ -92,24 +92,36 @@ const SPLIT = {
 
 const SCENARIOS = {
   clean: { label: '干净家宽', ip: '203.0.113.10', net: HOME },
-  datacenter: { label: '机房加代理', ip: '198.51.100.20', v6: '2001:db8::20', net: CLOUD },
+  datacenter: { label: '机房加代理', ip: '198.51.100.20', v6: '2001:db8::20', net: CLOUD, vpnDetectionFlags: { is_vpn: true, is_tor: false, is_relay: false, is_bogon: false } },
   split: { label: '国内外分流', ip: '203.0.113.60', domestic: '192.0.2.99', net: SPLIT },
+  // Rule-based routing per site, set up from mainland China: AI services and Netflix leave through their own nodes,
+  // and the rules miss api.openai.com, which falls through to a Hong Kong node. WebRTC goes around the proxy.
+  routes: {
+    label: '按站点分流', ip: '203.0.113.70', net: { ...HOME, browser: { zone: 'Asia/Shanghai', languages: ['zh-CN', 'zh'] } },
+    exits: {
+      chatgpt: ['198.51.100.70', 'US'], 'openai-api': ['198.51.100.71', 'HK'], claude: ['198.51.100.70', 'US'], 'anthropic-api': ['198.51.100.70', 'US'],
+      google: '198.51.100.0/24', netflix: ['192.0.2.70', 'SG'],
+    },
+    webrtc: { status: 'ok', supported: true, srflx: ['192.0.2.200'], leakIPs: ['192.0.2.200'], leak: true, mdns: true, localIPs: [], localExposed: false, summary: '模拟：UDP 出口 192.0.2.200 不同于网页出口' },
+  },
   partial: {
-    label: '部分来源失败', ip: '192.0.2.30', net: HOME,
+    label: '部分来源失败', ip: '192.0.2.30', net: HOME, vpnDetectionFlags: { is_vpn: false, is_bogon: false },
+    exits: { google: false },
     faults: [
       [/^https:\/\/ipapi\.co\//, 500], [/^https:\/\/ipwho\.is\//, 'network'], [/^https:\/\/api\.ipquery\.io\//, 'html'],
       [/^api:\/v1\/proxycheck/, 502], [/^api:\/v1\/ipqs/, 503], [/maxmind-geo-lite/, 503], [/otx\.alienvault\.com/, 'network'],
       [/greensnow/, 404], [/uceprotect/, 'network'], [/peeringdb\.com/, 'network'], [/(?:\/v1\/page|:4188\/lookup)\/ipsuper/, 503],
+      [/^https:\/\/api\.fast\.com\//, 'network'],
     ],
   },
   ratelimit: {
     label: '限流（429）', ip: '203.0.113.40', net: HOME,
     // The local lookup service is down here too, so page lookups reach the rate-limited API route.
-    faults: [[/^api:\/v1\//, 429], [/:4188\/lookup\//, 'network'], [/^https:\/\/(?:ipapi\.co|ipwho\.is|www\.iplocate\.io|ipok\.io|api\.ipquery\.io|ipinfo\.io)\//, 429]],
+    faults: [[/^api:\/v1\//, 429], [/:4188\/lookup\//, 'network'], [/^https:\/\/(?:ipapi\.co|ipwho\.is|www\.iplocate\.io|ipok\.io|api\.ipquery\.io|api\.vpndetection\.io|ipinfo\.io)\//, 429]],
   },
   timeout: {
     label: '来源超时', ip: '203.0.113.50', net: HOME,
-    faults: [[/^api:\/v1\/(?:ip2location|dbip)/, 'hang'], [/^https:\/\/(?:ipleak\.net|rdap\.org\/ip|ip\.guide\/\d|get\.geojs\.io|myip\.ipip\.net)/, 'hang'], [/bl\.spamcop\.net/, 'hang']],
+    faults: [[/^api:\/v1\/(?:ip2location|dbip)/, 'hang'], [/^https:\/\/(?:ipleak\.net|rdap\.org\/ip|ip\.guide\/\d|get\.geojs\.io|api\.vpndetection\.io|myip\.ipip\.net)/, 'hang'], [/bl\.spamcop\.net/, 'hang']],
   },
 };
 
@@ -118,8 +130,11 @@ const SCENARIOS = {
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const status = (code, body, headers = {}) => new Response(JSON.stringify(body), { status: code, headers: { ...JSON_HEADERS, ...headers } });
 
-function routes({ ip: self, v6, domestic, net }) {
+function routes({ ip: self, v6, domestic, net, vpnDetectionFlags, exits = {} }) {
   const { flags: f } = net;
+  // Per-site probes see the scenario's own exit for that site, or the ordinary exit.
+  const exitOf = id => exits[id] || [self, net.country];
+  const traceHost = { 'chatgpt.com': 'chatgpt', 'api.openai.com': 'openai-api', 'claude.ai': 'claude', 'api.anthropic.com': 'anthropic-api' };
   const worker = (route, ip) => ({
     status: 'success', ip, country: net.country, region: net.region, city: net.city, lat: net.lat, lon: net.lon, asn: net.asn, org: net.org, timezone: net.tz,
     hostname: net.hostname(ip), usageType: net.usage, companyType: net.company, flags: f, risk: net.risk, ...net.extras[route],
@@ -169,6 +184,21 @@ function routes({ ip: self, v6, domestic, net }) {
     [/^https:\/\/api\.ip\.sb\/ip$/, () => self],
     [/^https:\/\/ipinfo\.io\/json/, () => ({ ip: self })],
     [/^https:\/\/myip\.ipip\.net\/json/, () => ({ data: { ip: domestic || self, location: domestic ? ['中国', '上海', '上海', '', '电信'] : [] } })],
+    [/^https:\/\/(chatgpt\.com|api\.openai\.com|claude\.ai|api\.anthropic\.com)\/cdn-cgi\/trace/, ([, host]) => {
+      const [ip, loc] = exitOf(traceHost[host]);
+      return `fl=1f1\nh=${host}\nip=${ip}\nloc=${loc}\ncolo=${net.colo}\nhttp=http/2\ntls=TLSv1.3\nwarp=off\ngateway=off\n`;
+    }],
+    // exits.google === false: Google answers without forwarding a client subnet.
+    [/^https:\/\/dns\.google\/resolve\?name=o-o\.myaddr\.l\.google\.com/, () => ({
+      Status: 0, Answer: [
+        { name: 'o-o.myaddr.l.google.com.', type: 16, TTL: 60, data: '"192.0.2.250"' },
+        ...(exits.google === false ? [] : [{ name: 'o-o.myaddr.l.google.com.', type: 16, TTL: 60, data: `"edns0-client-subnet ${exits.google || prefixOf(self)}"` }]),
+      ],
+    })],
+    [/^https:\/\/api\.fast\.com\/netflix\/speedtest\/v2/, () => {
+      const [ip, country] = exitOf('netflix');
+      return { client: { ip, asn: String(net.asn), isp: net.org, location: { city: net.city, country } }, targets: [] };
+    }],
 
     // The site's own API.
     [/^api:\/health$/, () => ({
@@ -191,6 +221,14 @@ function routes({ ip: self, v6, domestic, net }) {
       location: { country_code: net.country, state: net.region, city: net.city, latitude: net.lat, longitude: net.lon, timezone: net.tz },
       risk: { is_vpn: f.vpn, is_proxy: f.proxy, is_tor: f.tor, is_datacenter: f.hosting, is_mobile: false, risk_score: net.risk },
     })],
+    [/^https:\/\/api\.vpndetection\.io\/([^/?]+)$/, ([, target]) => {
+      const ip = decode(target);
+      return {
+        ip, ...(vpnDetectionFlags || { is_vpn: f.vpn, is_tor: f.tor, is_relay: f.relay, is_bogon: f.bogon }),
+        location: { country: net.country, timezone: net.tz },
+        asn: { asn: net.asn, name: net.org, prefix: prefixOf(ip), type: net.asnType },
+      };
+    }],
     [/^https:\/\/ipwho\.is\/(.+)$/, ([, ip]) => ({
       success: true, ip: decode(ip), country_code: net.country, region: net.region, city: net.city, latitude: net.lat, longitude: net.lon,
       timezone: { id: net.tz }, connection: { asn: net.asn, org: net.org, isp: net.org, domain: net.domain },
@@ -348,7 +386,7 @@ export function install() {
     useExit: ip => { current = { ...current, ...(ip.includes(':') ? { v6: ip } : { ip }) }; },
     // The browser's own zone and languages come from the scenario too, so it scores the same on every machine.
     env: { tz: { zone: browser.zone, offset: zoneOffset(browser.zone) }, lang: { languages: browser.languages } },
-    webrtc: { status: 'ok', supported: false, srflx: [], leak: false, summary: '模拟模式：没有运行 WebRTC 实测' },
+    webrtc: SCENARIOS[id].webrtc || { status: 'ok', supported: false, srflx: [], leak: false, summary: '模拟模式：没有运行 WebRTC 实测' },
     captcha: { status: 'error', error: '模拟模式：没有加载验证脚本，本项不计分' },
     flag: code => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 15"><rect width="20" height="15" fill="#3a3f4b"/><text x="10" y="11" font-size="8" font-family="sans-serif" text-anchor="middle" fill="#fff">${code}</text></svg>`)}`,
   };

@@ -6,7 +6,7 @@
  */
 import { getJSON, countryCode, asnNumber, text, bool, num, parseIP, sameIP, reverseName } from './util.js';
 import { API_BASE } from '../config.js';
-import { OWN_KEY_PROVIDERS, keyFor, ownKeyResponse } from './own-keys.js?v=4';
+import { OWN_KEY_PROVIDERS, keyFor, ownKeyResponse } from './own-keys.js';
 
 const flags = (values = {}) => ({ vpn: null, proxy: null, tor: null, hosting: null, relay: null, abuser: null, crawler: null, mobile: null, bogon: null, ...values });
 const RIPE = 'https://stat.ripe.net/data';
@@ -149,6 +149,23 @@ export const SOURCES = [
         usageType: data.risk?.is_datacenter === true ? 'hosting' : data.risk?.is_mobile === true ? 'mobile' : null,
         risk: num(data.risk?.risk_score),
       };
+    },
+  },
+  {
+    // Keyless with CORS. asn.type describes the announcing network, not the address, so it is shown like
+    // ipapi.is's asnType rather than voted as a usage type; location is shown without a location vote.
+    id: 'vpndetection', name: 'VPNDetection', group: 'intel', site: ip => `https://vpndetection.io/${ip}`,
+    async run(ip, ctx) {
+      const { data } = await json(`https://api.vpndetection.io/${encodeURIComponent(ip)}`, ctx);
+      if (!data?.ip) fail('未返回目标 IP');
+      checkIP(data.ip, ip);
+      const info = {
+        country: countryCode(data.location?.country), tz: text(data.location?.timezone),
+        asn: asnNumber(data.asn?.asn), org: text(data.asn?.name), prefix: text(data.asn?.prefix), asnType: text(data.asn?.type),
+      };
+      const labels = { vpn: bool(data.is_vpn), tor: bool(data.is_tor), relay: bool(data.is_relay), bogon: bool(data.is_bogon) };
+      if (![...Object.values(info), ...Object.values(labels)].some(value => value != null)) fail('未返回可用字段');
+      return { ...info, flags: flags(labels), geoVote: false, asnVote: false };
     },
   },
   {

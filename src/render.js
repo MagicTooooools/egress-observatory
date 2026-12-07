@@ -1,12 +1,13 @@
 /** DOM rendering. All external text goes through esc(). */
-import { esc, countryName, maskIP, maskText, formatOffset, zoneOffset } from './util.js?v=4.1';
-import { SOURCES } from './sources.js?v=3.7';
-import { DNSBLS, CIDR_LISTS } from './blocklists.js?v=2';
-import { CATEGORIES, TYPE_LABEL, UNSURE } from './score.js?v=5.2';
+import { esc, countryName, maskIP, maskText, formatOffset, zoneOffset } from './util.js';
+import { SOURCES } from './sources.js';
+import { DNSBLS, CIDR_LISTS } from './blocklists.js';
+import { CATEGORIES, TYPE_LABEL, UNSURE, AI_BLOCKED } from './score.js';
+import { EGRESS_SERVICES } from './probes.js';
 import { captchaConfig } from './captcha.js';
-import { mock } from './mock.js?v=3';
-import { PAGE_PROVIDERS } from './page-providers.js?v=1';
-import { helperBrowser, helperStore } from './helper-stores.js?v=2';
+import { mock } from './mock.js';
+import { PAGE_PROVIDERS } from './page-providers.js';
+import { helperBrowser, helperStore } from './helper-stores.js';
 
 const $ = id => document.getElementById(id);
 // Below this version the page asks for an update. Store updates reach installs gradually, so raise it by hand
@@ -76,7 +77,7 @@ const ipText = value => {
   const raw = String(value ?? '');
   return maskText(raw) === raw ? esc(raw) : `<span class="ipt" data-raw="${esc(raw)}">${esc(scrub(raw))}</span>`;
 };
-const pen = pts => pts ? `<span class="pen">−${Math.round(pts)}</span>` : '';
+const pen = pts => pts ? `<span class="pen">−${fmt(pts)}</span>` : '';
 const asnLink = asn => asn ? `<a class="asn" href="https://bgp.tools/as/${asn}" target="_blank" rel="noopener noreferrer">AS${asn}</a>` : '—';
 const pct = value => typeof value === 'number' ? `${Math.round(value * 100)}%` : '—';
 const fmt = value => (Math.round(value * 10) / 10).toString();
@@ -91,7 +92,7 @@ const ASN_LABEL = { isp: 'ISP', mobile: '移动运营商', hosting: '机房 / �
  * parts: [{ value, share }] sorted desc. Shows up to two parts; the gradient sits at their split.
  * tone overrides a value's colour; conflict ('bad' | 'warn') marks a label that the detection contradicts (red + "!").
  */
-function mixTag({ parts, labels, certainty = 1, tip = '', size = '', tone = {}, conflict = null }) {
+function mixTag({ key, parts, labels, certainty = 1, tip = '', size = '', tone = {}, conflict = null }) {
   const shown = (parts || []).filter((part, index) => index === 0 || part.share >= 0.2).slice(0, 2);
   if (!shown.length) return '<span class="muted">—</span>';
   const mixed = shown.length === 2;
@@ -101,7 +102,7 @@ function mixTag({ parts, labels, certainty = 1, tip = '', size = '', tone = {}, 
   const c2 = mixed ? color(shown[1].value) : c1;
   const split = mixed ? Math.round(shown[0].share / (shown[0].share + shown[1].share) * 100) : 100;
   const unsure = certainty < UNSURE;
-  return `<span class="tag2 ${size}${mixed ? ' mixed' : ''}${unsure ? ' unsure' : ''}${conflict ? ` conflict conflict-${conflict}` : ''}" tabindex="0" data-tip="${esc(tip)}" style="--c1:${c1};--c2:${c2};--split:${split}%">`
+  return `<span class="tag2 ${size}${mixed ? ' mixed' : ''}${unsure ? ' unsure' : ''}${conflict ? ` conflict conflict-${conflict}` : ''}" tabindex="0" data-focus-key="${key}" data-tip="${esc(tip)}" style="--c1:${c1};--c2:${c2};--split:${split}%">`
     + `<span class="tag2-text">${esc(shown.map(part => name(part.value)).join(' / '))}</span>${unsure ? '<i class="q" aria-label="不确定">?</i>' : ''}${conflict ? '<i class="x" aria-label="与检测结果矛盾">!</i>' : ''}</span>`;
 }
 
@@ -131,7 +132,7 @@ function typeTag(result) {
   if (t.hosting.clear.length) lines.push(`未标记机房：${t.hosting.clear.join('、')}`);
   lines.push(certaintyLine(t.certainty));
   const tone = clash ? { residential: clash.level, mobile: clash.level } : {};
-  return mixTag({ parts: t.mix, labels: IP_TYPE_LABEL, certainty: t.certainty, tip: lines.join('\n'), tone, conflict: clash?.level });
+  return mixTag({ key: 'ip-type', parts: t.mix, labels: IP_TYPE_LABEL, certainty: t.certainty, tip: lines.join('\n'), tone, conflict: clash?.level });
 }
 
 /** The ASN's own claim (PeeringDB, its name) that independent evidence contradicts, if any. */
@@ -150,8 +151,8 @@ function asnTag(run, size = '') {
     inferred.mix.slice(0, 4).map(part => `${ASN_LABEL[part.value]} ${pct(part.share)}`).join(' · '),
     `推断置信 ${pct(inferred.confidence)}${inferred.confidence < UNSURE ? '：依据少或互相矛盾，所以标了 ?' : ''}`, '依据：', ...inferred.reasons.map(reason => `· ${reason}`)];
   // A self-declared type that independent evidence contradicts is shown as the claim itself ("ISP"), in red or yellow.
-  if (clash) return mixTag({ parts: [{ value: clash.cls, share: 1 }], labels: ASN_LABEL, tip: lines.join('\n'), size, tone: { [clash.cls]: clash.level }, conflict: clash.level });
-  return mixTag({ parts: inferred.mix, labels: ASN_LABEL, certainty: inferred.confidence, tip: lines.join('\n'), size });
+  if (clash) return mixTag({ key: 'asn-type', parts: [{ value: clash.cls, share: 1 }], labels: ASN_LABEL, tip: lines.join('\n'), size, tone: { [clash.cls]: clash.level }, conflict: clash.level });
+  return mixTag({ key: 'asn-type', parts: inferred.mix, labels: ASN_LABEL, certainty: inferred.confidence, tip: lines.join('\n'), size });
 }
 
 /** Why a source's 家宽 / 移动 label is contradicted: the IP is judged a datacenter, or its ASN is one by independent evidence. */
@@ -180,14 +181,14 @@ function nativeTag(result) {
   const parts = [{ value: 'native', share }, { value: 'broadcast', share: 1 - share }].sort((a, b) => b.share - a.share);
   const labels = (value, mixed) => value === 'native' ? (mixed ? '原生' : '原生 IP') : (mixed ? `广播·${n.regCountry === country ? n.regVotes.find(item => item.value !== country)?.value : n.regCountry}` : `广播 IP · 注册地 ${n.regCountry}`);
   const lines = ['IP 原生性：注册国家与定位国家是否一致', `定位国家 ${country}`, ...n.regVotes.map(item => `注册地 ${item.value}：${item.by.join('、')}`), certaintyLine(n.certainty)];
-  return mixTag({ parts, labels, certainty: n.certainty, tip: lines.join('\n') });
+  return mixTag({ key: 'native', parts, labels, certainty: n.certainty, tip: lines.join('\n') });
 }
 
 function leaseTag(result) {
   const lease = result.checks.lease;
   if (!lease || !(lease.leased || lease.possible)) return '';
   const certainty = lease.confidence >= 0.7 ? 1 : 0.5;
-  return mixTag({ parts: [{ value: 'leased', share: 1 }], labels: { leased: lease.leased ? '租赁地址段' : '可能租赁' }, certainty,
+  return mixTag({ key: 'leased', parts: [{ value: 'leased', share: 1 }], labels: { leased: lease.leased ? '租赁地址段' : '可能租赁' }, certainty,
     tip: ['地址段像是租来或转售的（代理商常用）', `把握 ${pct(lease.confidence)}`, ...lease.reasons.map(reason => `· ${reason}`)].join('\n') });
 }
 
@@ -199,7 +200,7 @@ function asnRepTag(run, result) {
   const tip = ['ASN 信誉：整个 ASN 的地址里近期有多少在威胁列表上', `宣告 ${rep.size.toLocaleString()} 个 IPv4，近期上榜 ${rep.listed.toLocaleString()} 次`,
     ...Object.entries(rep.counts).filter(([, count]) => count).map(([name, count]) => `· ${name} ${count}`),
     `密度 ${rep.per10k} / 万，全网平均 ${rep.baseline} / 万，约为平均的 ${rep.ratio} 倍`].join('\n');
-  return `${mixTag({ parts: [{ value: tone === 'good' ? 'residential' : tone === 'warn' ? 'hosting' : 'bad', share: 1 }], labels: { residential: label, hosting: label, bad: label }, tip })} <span class="muted small">${rep.per10k} / 万 · 平均 ${rep.ratio} 倍</span>`;
+  return `${mixTag({ key: 'asn-rep', parts: [{ value: tone === 'good' ? 'residential' : tone === 'warn' ? 'hosting' : 'bad', share: 1 }], labels: { residential: label, hosting: label, bad: label }, tip })} <span class="muted small">${rep.per10k} / 万 · 平均 ${rep.ratio} 倍</span>`;
 }
 
 function listValue(item) {
@@ -209,30 +210,95 @@ function listValue(item) {
   return `${item.listed ? `命中 ${item.match}` : '未命中'}${neighbours}`;
 }
 
-let tipNode = null; let tipFor = null;
+let tipNode, tipFor, tipMode;
+let pointerX, pointerY;
+
+// Each rebuilt target has a semantic key within its persistent render container.
+// Unchanged controls (including static header buttons) keep their DOM identity.
+function rememberTarget(el) {
+  return el && { el, root: el.closest('[id]'), key: el.dataset.focusKey };
+}
+function currentTarget(target) {
+  if (!target) return null;
+  if (target.el.isConnected) return target.el.dataset.tip ? target.el : null;
+  return target.key && target.root?.isConnected
+    ? target.root.querySelector(`[data-tip][data-focus-key="${CSS.escape(target.key)}"]`) : null;
+}
+// A multi-line tip's first line is its title: it goes into its own element so it bolds as a whole line
+// (::first-line would only bold the first laid-out line). A single-line tip gets no title at all.
+// Content is filled with textContent only — tips carry source-returned data.
+function setTipContent(text) {
+  const scrubbed = scrub(text);
+  const [head, ...rest] = scrubbed.split('\n');
+  tipNode.textContent = '';
+  if (!rest.length) { tipNode.textContent = scrubbed; return; }
+  const title = document.createElement('div');
+  title.className = 'tip-title';
+  title.textContent = head;
+  const body = document.createElement('div');
+  body.textContent = rest.join('\n');
+  tipNode.append(title, body);
+}
+// Shown from both the event handlers and afterRerender (which runs outside
+// initTooltips' scope), so it lives at module level.
+function showTip(target, mode) {
+  tipFor = target;
+  tipMode = mode;
+  setTipContent(target.dataset.tip);
+  const rect = target.getBoundingClientRect();
+  // Keyboard focus can scroll smoothly into view over several render frames.
+  tipNode.classList.toggle('on', rect.top < innerHeight && rect.bottom > 0);
+  const box = tipNode.getBoundingClientRect();
+  const above = rect.top - box.height - 8;
+  const top = above >= 8 ? above : rect.bottom + 8;
+  const left = Math.min(Math.max(8, rect.left + rect.width / 2 - box.width / 2), innerWidth - box.width - 8);
+  tipNode.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
+}
 export function initTooltips() {
   tipNode = document.createElement('div');
   tipNode.id = 'tip'; tipNode.setAttribute('role', 'tooltip');
   document.body.append(tipNode);
-  const show = target => {
-    tipFor = target;
-    tipNode.textContent = scrub(target.dataset.tip);
-    tipNode.classList.add('on');
-    const rect = target.getBoundingClientRect(); const box = tipNode.getBoundingClientRect();
-    const above = rect.top - box.height - 8;
-    const top = above >= 8 ? above : rect.bottom + 8;
-    const left = Math.min(Math.max(8, rect.left + rect.width / 2 - box.width / 2), innerWidth - box.width - 8);
-    tipNode.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
-  };
-  const hide = () => { tipFor = null; tipNode.classList.remove('on'); };
   const pick = event => event.target.closest?.('[data-tip]');
-  document.addEventListener('pointerover', event => { const target = pick(event); if (target?.dataset.tip) { if (target !== tipFor) show(target); } else if (tipFor) hide(); });
-  document.addEventListener('focusin', event => { const target = pick(event); if (target?.dataset.tip) show(target); });
-  document.addEventListener('focusout', hide);
-  addEventListener('scroll', hide, { passive: true });
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+  document.addEventListener('pointermove', event => {
+    // Layout changes can put a different card under a stationary pointer.
+    if (event.clientX === pointerX && event.clientY === pointerY) return;
+    pointerX = event.clientX; pointerY = event.clientY;
+    const target = pick(event);
+    if (target?.dataset.tip) {
+      if (target !== tipFor || tipMode !== 'hover') showTip(target, 'hover');
+    } else hideTip();
+  }, { passive: true });
+  document.addEventListener('pointerout', event => {
+    if (!event.relatedTarget) { pointerX = pointerY = undefined; if (tipMode === 'hover') hideTip(); }
+  });
+  document.addEventListener('focusin', event => {
+    const target = pick(event);
+    if (target?.dataset.tip) showTip(target, 'focus');
+  });
+  document.addEventListener('focusout', () => { if (tipMode === 'focus') hideTip(); });
+  addEventListener('scroll', () => { if (tipFor) refreshTip(tipFor, tipMode); }, { passive: true });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') hideTip(); });
 }
-export function refreshTip() { if (tipFor && !tipFor.isConnected) { tipFor = null; tipNode?.classList.remove('on'); } }
+function hideTip() {
+  tipFor = tipMode = null;
+  tipNode.classList.remove('on');
+}
+export function beforeRerender() {
+  const active = document.activeElement;
+  return { focus: rememberTarget(active?.matches('[data-tip]') ? active : null),
+    tip: rememberTarget(tipFor), mode: tipMode };
+}
+export function afterRerender({ focus, tip, mode }) {
+  const active = currentTarget(focus);
+  if (active && active !== document.activeElement) active.focus({ preventScroll: true });
+  refreshTip(currentTarget(tip), mode);
+}
+function refreshTip(target, mode) {
+  if (target && (mode === 'focus' ? target === document.activeElement
+    : document.elementFromPoint(pointerX, pointerY)?.closest('[data-tip]') === target)) {
+    showTip(target, mode);
+  } else if (tipFor) hideTip();
+}
 
 function itemPts(result, id) {
   return result.categories.flatMap(category => category.items).filter(item => item.id === id || item.id.startsWith(`${id}-`)).reduce((sum, item) => sum + item.pts, 0);
@@ -240,28 +306,14 @@ function itemPts(result, id) {
 
 // ---------- hero ----------
 
-function tweenNumber(node, to) {
-  const from = Number(node.dataset.v);
-  node.dataset.v = to;
-  cancelAnimationFrame(node.raf);
-  if (!Number.isFinite(from) || from === to || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) { node.textContent = to; return; }
-  const start = performance.now();
-  const frame = now => {
-    const k = Math.min(1, (now - start) / 700);
-    node.textContent = Math.round(from + (to - from) * (1 - (1 - k) ** 3));
-    if (k < 1) node.raf = requestAnimationFrame(frame);
-  };
-  node.raf = requestAnimationFrame(frame);
-}
-
-// Score ring: a full circle whose value arc is a gradient from a deep to a bright shade of the grade colour.
-// The arc, its round caps and the sweep are CSS (conic gradient + ring mask, driven by --p); updates only move --p.
+// Score ring: the arc runs from a deep to a bright shade of the grade colour, with a fixed tick at the base 92.
+// The arc, its round caps and the sweep are CSS (driven by --p); updates only move --p.
 function renderRing(result, g) {
   const box = $('score-ring');
   box.classList.add('has-score');
   box.dataset.tone = g.tone;
   box.style.setProperty('--p', result.score);
-  tweenNumber(box.querySelector('.ring-text strong'), result.score);
+  box.querySelector('.ring-text strong').textContent = result.score; // the final value at once, never a count-up
   const grade = box.querySelector('.ring-text span');
   grade.className = `tone-${g.tone}`;
   grade.textContent = `${g.letter} 级`;
@@ -271,7 +323,7 @@ function renderRing(result, g) {
 // A score item resting on an uncertain label or a likely misjudgement: "?" beside it, the reason in its tooltip.
 const QMARK = '<i class="qmark" aria-label="证据不足或可能误判，按比例计">?</i>';
 const itemTip = item => [item.detail, item.unsure ? `? ${item.why}` : ''].filter(Boolean).join('\n');
-const scoreLine = (item, plus = false) => `<li class="${plus ? 'plus' : ''}${item.unsure ? ' unsure' : ''}" tabindex="0" data-tip="${esc(itemTip(item))}"><span class="dot"></span><b>${plus ? '+' : '−'}${fmt(item.pts)}</b> ${esc(item.label)}${item.unsure ? QMARK : ''}</li>`;
+const scoreLine = (item, plus = false) => `<li class="${plus ? 'plus' : ''}${item.unsure ? ' unsure' : ''}" tabindex="0" data-focus-key="score:${plus ? 'bonus' : 'deduction'}:${esc(item.id)}" data-tip="${esc(itemTip(item))}"><span class="dot"></span><b>${plus ? '+' : '−'}${fmt(item.pts)}</b> ${esc(item.label)}${item.unsure ? QMARK : ''}</li>`;
 const signed = value => (value > 0 ? `+${value}` : value < 0 ? `−${-value}` : '±0');
 
 /** What the IP itself scores and what this connection adds or costs, side by side. */
@@ -301,7 +353,7 @@ export function renderHero(run, result, view) {
   renderRing(result, g);
   $('verdict').innerHTML = `
     <div class="verdict-head"><span class="verdict-label tone-${g.tone}">${esc(g.label)}</span>
-      <span class="confidence c-${result.confidence.level}" tabindex="0" data-tip="评分可信程度&#10;成功来源 ${result.confidence.sources} 个；匿名类字段 ${result.confidence.anonSources} 个来源">置信度${{ high: '高', medium: '中', low: '低' }[result.confidence.level]}</span>
+      <span class="confidence c-${result.confidence.level}" tabindex="0" data-focus-key="confidence" data-tip="评分可信程度&#10;成功来源 ${result.confidence.sources} 个；匿名类字段 ${result.confidence.anonSources} 个来源">置信度${{ high: '高', medium: '中', low: '低' }[result.confidence.level]}</span>
       ${pending ? `<span class="pending-note">${icon('pending')}正在等待 ${pending} 个第三方来源返回，分数可能还会变化</span>` : ''}</div>
     <p class="verdict-text">${esc(result.verdict)}</p>
     ${scoreGroups(run, result)}`;
@@ -320,15 +372,38 @@ export function renderHero(run, result, view) {
 export function renderEgress(egress, run, view) {
   const box = $('egress');
   if (!egress) { box.innerHTML = '<p class="muted">正在识别你的出口…</p>'; return; }
-  const rows = egress.results.map(item => {
+  const row = item => {
     const target = run && item.ip && run.ip === item.ip;
+    const host = item.host ? `${item.host}${item.service === 'google' ? '：Gemini 页面不允许网页读取，取 Google 自家 DNS 收到的客户端网段' : ''}` : '';
+    const value = item.status === 'pending' ? `<span class="muted">${icon('pending')}等待返回</span>`
+      : item.ip ? `<button type="button" class="eg-ip" data-check="${esc(item.ip)}" data-focus-key="egress:${esc(item.name)}:${esc(item.ip)}" data-tip="${item.service ? esc('检测这个 IP：只看 IP 本身。它只承载这个服务的流量，连接实测走的是普通出口，不算到它头上') : '检测这个 IP'}">${ipSpan(item.ip, view.masked)}</button>`
+        : item.prefix ? `<span class="eg-ip eg-prefix" tabindex="0" data-focus-key="egress:${esc(item.name)}" data-tip="${esc('Google 只回传所在网段，无法单独检测')}">${ipText(item.prefix)}</span>`
+          : `<span class="muted"${item.service ? ` tabindex="0" data-focus-key="egress:${esc(item.name)}" data-tip="${esc('没有读到这个站点看到的出口：请求失败、被拦截或站点不允许网页读取。不计分')}"` : ''}>无响应</span>`;
     return `<li class="${target ? 'is-target' : ''}">
-      <span class="eg-name">${esc(item.name)}</span>
-      ${item.status === 'pending' ? `<span class="muted">${icon('pending')}等待返回</span>` : item.ip ? `<button type="button" class="eg-ip" data-check="${esc(item.ip)}" title="检测这个 IP">${ipSpan(item.ip, view.masked)}</button>` : '<span class="muted">无响应</span>'}
+      <span class="eg-name"${host ? ` tabindex="0" data-focus-key="egress-host:${esc(item.id)}" data-tip="${esc(host)}"` : ''}>${esc(item.name)}</span>
+      <span class="eg-val">${item.country && item.service ? flag(item.country) : ''}${value}</span>
     </li>`;
+  };
+  // Ordinary sites first, then the per-service probes that rule sets often route through their own nodes.
+  const sections = [
+    ['普通网站', item => !item.service && !item.domestic], ['国内站点', item => item.domestic],
+    ['AI 服务', item => EGRESS_SERVICES[item.service]?.group === 'ai'], ['流媒体', item => EGRESS_SERVICES[item.service]?.group === 'stream'],
+  ];
+  const rows = sections.map(([label, test]) => {
+    const items = egress.results.filter(test);
+    return items.length ? `<li class="eg-group">${esc(label)}</li>${items.map(row).join('')}` : '';
   }).join('');
-  const note = egress.split ? `<p class="eg-note warn">${icon('warn')}${esc(egress.summary)}</p>`
-    : egress.domesticDiffers ? `<p class="eg-note">${icon('info')}${esc(egress.summary)}</p>` : '';
+  const notes = [];
+  if (egress.split) notes.push(['warn', `${egress.summary}，出口在轮换或负载均衡`]);
+  for (const service of egress.services || []) {
+    if (service.mixed) notes.push(['warn', `${service.name} 的 ${service.hosts.join('、')} 看到不同出口（${service.exits.join('、')}${service.countries.length > 1 ? `，${service.countries.join('/')}` : ''}），同一账号会在这些地址间切换；检查分流规则是否漏了其中的域名`]);
+    const blocked = service.group === 'ai' ? service.countries.filter(code => AI_BLOCKED.has(code)) : [];
+    if (blocked.length) notes.push(['bad', `${service.name} 经${blocked.map(countryName).join('、')}的出口访问，不在支持地区`]);
+  }
+  const routed = (egress.services || []).filter(service => service.routed && !service.mixed);
+  if (routed.length) notes.push(['info', `按站点分流：${routed.map(service => `${service.name} → ${service.exits.join('、')}${service.country ? `（${countryName(service.country)}）` : ''}`).join('；')}，与普通网站的出口不同。各服务只看到自己的出口，不额外扣分`]);
+  if (egress.domesticDiffers) notes.push(['info', `国内站点看到 ${egress.domestic}，海外站点看到 ${egress.v4}（分流规则生效）`]);
+  const note = notes.map(([level, text]) => `<p class="eg-note ${level === 'info' ? '' : level}">${icon(level === 'bad' ? 'bad' : level)}<span>${ipText(text)}</span></p>`).join('');
   box.innerHTML = `<ul class="egress-list">${rows}</ul>${note}
     ${egress.v6 ? '' : '<p class="muted small">没有发现 IPv6 出口。</p>'}`;
 }
@@ -345,7 +420,7 @@ function gauge(value, { low = '高危', high = '可信', label = '' } = {}) {
 }
 
 function tile({ label, level, value, sub, pts, title, wide = false }) {
-  return `<div class="tile lv-${level}${pts >= 1 ? ' has-pen' : ''}${wide ? ' tile-wide' : ''}" ${title ? `tabindex="0" data-tip="${esc(title)}"` : ''}>
+  return `<div class="tile lv-${level}${pts >= 1 ? ' has-pen' : ''}${wide ? ' tile-wide' : ''}" ${title ? `tabindex="0" data-focus-key="tile:${esc(label)}" data-tip="${esc(title)}"` : ''}>
     <div class="tile-head">${icon(level)}<span class="tile-label">${esc(label)}</span>${pen(pts)}</div>
     <div class="tile-value">${level === 'pending' && value === '—' ? WAIT : value}${sub ? ` <small>${sub}</small>` : ''}</div>
   </div>`;
@@ -364,22 +439,116 @@ export function renderChecks(run, result) {
   const abuse = c.abuse;
   const abuseText = abuse.level === 'none' ? '没有数据' : abuse.lists.length ? esc(abuse.lists.join('、')) : abuse.sfs?.appears ? `垃圾注册 ${abuse.sfs.appears} 次` : abuse.abuser.yes ? `${abuse.abuser.yes} 个来源标记` : '无记录';
   const tiles = [
-    { label: '网络类型', level: loading(t.level), value: t.label ? typeTag(result) : '—', sub: t.label ? typeSub : '', pts: itemPts(result, 'hosting') + itemPts(result, 'business') },
+    { label: '网络类型', level: loading(t.level), value: t.label ? typeTag(result) : '—', sub: t.label ? typeSub : '', pts: itemPts(result, 'hosting') },
     { label: '原生 IP', level: loading(native.level), value: native.native === null ? '—' : `${flag(native.regCountry)}${nativeTag(result)}`, sub: '', pts: itemPts(result, 'broadcast') },
-    { label: '定位一致', level: loading(geo.level), value: geoText, sub: geo.families > 1 ? `${geo.families} 个独立库` : '', pts: itemPts(result, 'geo-split') },
-    { label: '代理 / VPN', level: loading(anon.level), value: anonText, sub: anon.E > 0 ? '' : `${Math.max(anon.vpn.of, anon.proxy.of)} 源`, pts: itemPts(result, 'proxy') + itemPts(result, 'vpn') + itemPts(result, 'relay') + itemPts(result, 'crawler') + itemPts(result, 'shared') },
-    { label: 'Tor', level: loading(c.tor.level), value: c.tor.E > 0 ? `是 · ${esc(c.tor.by.join('、'))}` : c.tor.of ? '不是' : '—', sub: c.tor.of ? `${c.tor.of} 源` : '', pts: itemPts(result, 'tor') },
-    { label: '欺诈分数', level: loading(c.risk.level), value: c.risk.value === null ? '—' : String(c.risk.value), sub: c.risk.entries.length ? `${c.risk.entries.length} 个来源加权` : '', pts: itemPts(result, 'risk') },
-    { label: '滥用记录', level: loading(abuse.level), value: abuseText, sub: '', pts: itemPts(result, 'abuser') + itemPts(result, 'firehol') + itemPts(result, 'sfs') + itemPts(result, 'vulns') },
-    { label: '黑名单', level: loading(c.dnsbl.level), value: c.dnsbl.listed.length ? `收录 ${c.dnsbl.listed.length}` : c.dnsbl.checked ? '未收录' : '—', sub: c.dnsbl.checked ? `${c.dnsbl.checked} 个` : '', pts: itemPts(result, 'dnsbl'), title: c.dnsbl.listed.join('、') },
+    { label: '定位一致', level: loading(geo.level), value: geoText, sub: geo.families > 1 ? `${geo.families} 个独立库` : '', pts: itemPts(result, 'geo-split'), title: geoTip(geo) },
+    { label: '代理 / VPN', level: loading(anon.level), value: anonText, sub: anon.E > 0 ? '' : `${Math.max(anon.vpn.of, anon.proxy.of)} 源`, pts: itemPts(result, 'proxy') + itemPts(result, 'vpn') + itemPts(result, 'relay') + itemPts(result, 'crawler') + itemPts(result, 'shared'), title: anonTip(anon, c.sharers) },
+    { label: 'Tor', level: loading(c.tor.level), value: c.tor.E > 0 ? `是 · ${esc(c.tor.by.join('、'))}` : c.tor.of ? '不是' : '—', sub: c.tor.of ? `${c.tor.of} 源` : '', pts: itemPts(result, 'tor'), title: torTip(c.tor) },
+    { label: '欺诈分数', level: loading(c.risk.level), value: c.risk.value === null ? '—' : String(c.risk.value), sub: c.risk.entries.length ? `${c.risk.entries.length} 个来源加权` : '', pts: itemPts(result, 'risk'), title: riskTip(c.risk) },
+    { label: '滥用记录', level: loading(abuse.level), value: abuseText, sub: '', pts: itemPts(result, 'abuser') + itemPts(result, 'firehol') + itemPts(result, 'otx') + itemPts(result, 'vt') + itemPts(result, 'sfs') + itemPts(result, 'vulns'), title: abuseTip(abuse, c.ports) },
+    { label: '黑名单', level: loading(c.dnsbl.level), value: c.dnsbl.listed.length ? `收录 ${c.dnsbl.listed.length}` : c.dnsbl.checked ? '未收录' : '—', sub: c.dnsbl.checked ? `${c.dnsbl.checked} 个` : '', pts: itemPts(result, 'dnsbl'), title: dnsblTip(c.dnsbl) },
     asnTile(run, result, loading),
     neighbourTile(c.neighbours, result, loading),
-    { label: 'ASN 信誉', level: c.asnRep.level === 'none' ? (run.asnProfile && !run.asnProfile.routes ? 'none' : 'pending') : c.asnRep.level, value: c.asnRep.ratio === undefined ? '—' : c.asnRep.ratio >= 15 ? '较差' : c.asnRep.ratio >= 2 ? '一般' : c.asnRep.ratio <= 0.2 ? '优异' : c.asnRep.ratio < 0.5 ? '良好' : '正常', sub: c.asnRep.ratio === undefined ? '' : `滥用密度 ${c.asnRep.ratio} 倍均值`, pts: itemPts(result, 'asn-abuse') + itemPts(result, 'rpki'), title: c.asnRep.ratio === undefined ? '' : `整个 ASN 每万个地址有 ${c.asnRep.per10k} 个近期上榜，全网平均 ${c.asnRep.baseline}` },
-    { label: '开放端口', level: loading(c.ports.level), value: c.ports.ports.length ? esc(c.ports.ports.slice(0, 4).join(', ')) + (c.ports.ports.length > 4 ? '…' : '') : c.ports.level === 'none' ? '—' : '未发现', sub: c.ports.tags.length ? esc(c.ports.tags.join(' ')) : '' },
+    { label: 'ASN 信誉', level: c.asnRep.level === 'none' ? (run.asnProfile && !run.asnProfile.routes ? 'none' : 'pending') : c.asnRep.level, value: c.asnRep.ratio === undefined ? '—' : c.asnRep.ratio >= 15 ? '较差' : c.asnRep.ratio >= 2 ? '一般' : c.asnRep.ratio <= 0.2 ? '优异' : c.asnRep.ratio < 0.5 ? '良好' : '正常', sub: c.asnRep.ratio === undefined ? '' : `滥用密度 ${c.asnRep.ratio} 倍均值`, pts: itemPts(result, 'asn-abuse') + itemPts(result, 'rpki'), title: c.asnRep.ratio === undefined ? '' : `ASN 信誉\n整个 ASN 每万个地址有 ${c.asnRep.per10k} 个近期上榜，全网平均 ${c.asnRep.baseline}` },
+    // No Shodan record is unknown, not "scanned and nothing open".
+    { label: '开放端口', level: c.ports.unseen ? 'none' : loading(c.ports.level), value: c.ports.unseen ? '未被扫描' : c.ports.ports.length ? esc(c.ports.ports.slice(0, 4).join(', ')) + (c.ports.ports.length > 4 ? '…' : '') : c.ports.level === 'none' ? '—' : '未发现', sub: c.ports.tags.length ? esc(c.ports.tags.join(' ')) : c.ports.unseen ? 'Shodan 无记录' : '', title: portsTip(c.ports) },
     botTile(run, result),
     sharersTile(c.sharers, result, loading),
   ];
   $('checks').innerHTML = tiles.map(tile).join('');
+}
+
+// Tile tooltips: the title, then one line per fact — where the data comes from and what it means.
+// Scoring rules stay in SCORING.md. An empty string means no tooltip (nothing has come back yet).
+const tipOf = (title, lines) => (lines.filter(Boolean).length ? [title, ...lines.filter(Boolean)].join('\n') : '');
+const names = list => list.join('、');
+
+/** One flag's votes: who said yes, who explicitly said no. Sources that returned nothing for the flag are not listed. */
+function voteLines(t, what) {
+  if (!t.of) return [];
+  return [t.yes ? `标为${what}（${t.yes}/${t.of}）：${names(t.by)}` : `${t.of} 个来源都没有标为${what}`,
+    t.yes && t.clear.length ? `未标为${what}：${names(t.clear)}` : ''];
+}
+
+function anonTip(anon, sharers) {
+  return tipOf('代理 / VPN：各来源对这个 IP 的匿名出口标记', [
+    ...voteLines(anon.proxy, '代理'), ...voteLines(anon.vpn, ' VPN'),
+    anon.relay.E > 0 ? `标为隐私中继：${names(anon.relay.by)}` : '',
+    anon.crawler.E > 0 ? `标为爬虫 / 自动化：${names(anon.crawler.by)}` : '',
+    sharers.address >= 10 ? `多设备共用出口：Proxycheck 估计该地址近期约 ${sharers.address} 台设备` : '',
+  ]);
+}
+
+function torTip(tor) {
+  if (!tor.of) return '';
+  return tipOf('Tor：这个 IP 是不是 Tor 出口节点', [
+    `查了 ${tor.of} 个来源`,
+    tor.yes ? `判断是 Tor：${names(tor.by)}` : '都没有判断为 Tor',
+    tor.yes && tor.clear.length ? `判断不是：${names(tor.clear)}` : '',
+    tor.hard ? '这是直接确认：地址出现在 Tor 出口节点名单里，不是数据库的推断' : '',
+  ]);
+}
+
+function riskTip(risk) {
+  if (!risk.entries.length) return '';
+  return tipOf('欺诈分数：各来源给这个 IP 的风险评分，0 最干净，100 风险最高', [
+    risk.entries.map(entry => `${entry.by} ${entry.v}`).join(' · '),
+    `卡片上的 ${risk.value} 由这 ${risk.entries.length} 个分数综合而来`,
+  ]);
+}
+
+function geoTip(geo) {
+  if (!geo.country) return '';
+  return tipOf('定位一致：各地理库把这个 IP 定位到哪个国家', [
+    ...geo.countries.map(item => `${item.value}：${names(item.by)}`),
+    `${geo.count} 个来源给出了位置，归为 ${geo.families} 个独立库：几个来源用同一个底层数据库时只算一个，上面每个库列一个代表来源`,
+  ]);
+}
+
+// Shodan InternetDB tags. A tag without an entry is shown as is.
+const PORT_TAGS = {
+  proxy: '开着代理服务端口', vpn: '运行 VPN 服务', tor: '运行 Tor 服务', compromised: '主机疑似已被入侵', malware: '发现恶意软件', c2: '恶意软件的控制端',
+  doublepulsar: '感染了 DoublePulsar 后门', scanner: '在对外扫描', honeypot: '疑似蜜罐', cloud: '属于云服务商', cdn: '属于 CDN', 'self-signed': '使用自签名证书',
+  starttls: '有支持 STARTTLS 的服务', database: '开放数据库端口', iot: '物联网设备', ics: '工控设备', 'eol-os': '系统已停止维护', 'eol-product': '软件已停止维护',
+  devops: '开放运维工具', videogame: '游戏服务器', cryptocurrency: '加密货币相关服务', medical: '医疗设备',
+};
+
+function portsTip(ports) {
+  if (ports.unseen) return tipOf('开放端口：Shodan 的扫描记录', ['Shodan 没有这个 IP 的记录', '这表示没被扫描到，不代表没有开放端口']);
+  if (ports.level === 'none') return '';
+  return tipOf('开放端口：Shodan 扫描到的对外端口', [
+    ports.ports.length ? `共 ${ports.ports.length} 个：${ports.ports.join(', ')}` : 'Shodan 扫描过这个 IP，没有发现开放端口',
+    ...ports.tags.map(tag => `标签 ${tag}${PORT_TAGS[tag] ? `：${PORT_TAGS[tag]}` : ''}`),
+    ports.vulns ? `${ports.vulns} 个已知漏洞（CVE）：按端口上的软件版本推断，未实际验证` : '',
+  ]);
+}
+
+function dnsblTip(dnsbl) {
+  if (!dnsbl.checked) return '';
+  return tipOf('黑名单：邮件和反滥用系统常用的 DNS 黑名单', [
+    `查了 ${dnsbl.checked} 个 DNS 黑名单`,
+    dnsbl.listed.length ? `收录这个 IP：${names(dnsbl.listed)}` : '都没有收录这个 IP',
+  ]);
+}
+
+// A count VirusTotal did not return stays unknown: only two explicit zeros read as "nobody flagged it".
+function vtLine(vt) {
+  if (!vt || (vt.malicious === null && vt.suspicious === null)) return '';
+  if (vt.malicious === 0 && vt.suspicious === 0) return 'VirusTotal：没有安全厂商标记';
+  const count = (value, what) => (value === null ? `${what}的家数未返回` : `${value} 家安全厂商${what}`);
+  return `VirusTotal：${count(vt.malicious, '判定恶意')}、${count(vt.suspicious, '判定可疑')}`;
+}
+
+function abuseTip(abuse, ports) {
+  const { abuser, sfs, otx, vt } = abuse;
+  return tipOf('滥用记录：这个 IP 有没有攻击、垃圾注册等不良记录', [
+    !abuser.of ? '' : abuser.yes ? `标记滥用（${abuser.yes}/${abuser.of}）：${names(abuser.by)}` : `${abuser.of} 个来源都没有标记滥用`,
+    !abuse.listsChecked ? '' : abuse.listed.length ? `命中威胁列表：${names(abuse.listed)}（查了 ${abuse.listsChecked} 个）` : `${abuse.listsChecked} 个威胁列表都没有收录`,
+    !sfs ? '' : sfs.appears ? `StopForumSpam：垃圾注册记录 ${sfs.appears} 次${sfs.lastseen ? `，最近 ${sfs.lastseen.slice(0, 10)}` : ''}` : 'StopForumSpam：没有垃圾注册记录',
+    !otx ? '' : otx.benign ? 'AlienVault OTX：列为白名单 / 误报' : otx.pulses ? `AlienVault OTX：${otx.pulses} 份威胁报告提及` : 'AlienVault OTX：没有威胁报告提及',
+    vtLine(vt),
+    ports.vulns ? `Shodan：推断出 ${ports.vulns} 个已知漏洞（见「开放端口」）` : '',
+  ]);
 }
 
 /** 共享人数估计: the verdict, with each count in its own unit. Devices and browsers do not convert into people. */
@@ -390,7 +559,7 @@ function sharersTile(s, result, loading) {
   return {
     label: '共享人数估计', level: loading(s.level), value: s.tier || '—',
     sub: [s.address ? `该 IP 约 ${s.address} 台` : '', s.own >= 2 ? `本站 ${s.own} 个浏览器` : '', s.subnet ? `同段约 ${s.subnet} 台` : ''].filter(Boolean).join(' · '), pts: itemPts(result, 'sharers'),
-    title: `${proxycheck}。${log}。${known}以上都是估计，数值低也不能证明这个 IP 是独享的。`,
+    title: `共享人数估计\n${proxycheck}。${log}。${known}以上都是估计，数值低也不能证明这个 IP 是独享的。`,
   };
 }
 
@@ -402,7 +571,7 @@ function asnTile(run, result, loading) {
   const level = clash && rank[clash.level] > rank[c.level] ? clash.level : c.level;
   const value = clash?.level === 'bad' ? '冲突' : c.consistency ? (c.consistency.ok ? (c.consistency.warn || clash ? '需留意' : '一致') : '冲突') : '—';
   return { label: 'ASN 一致性', level: loading(level), value, sub: c.consistency || clash ? asnTag(run) : '',
-    pts: itemPts(result, 'asn-conflict') + itemPts(result, 'leased'), title: [c.consistency?.text, clash?.text].filter(Boolean).join('\n') };
+    pts: itemPts(result, 'asn-conflict') + itemPts(result, 'leased') + itemPts(result, 'asn-young'), title: [c.consistency?.text, clash?.text].filter(Boolean).join('\n') };
 }
 
 /** Human share as a green bar from the left, bot share as a pink bar from the right, each share written under its end. */
@@ -457,6 +626,7 @@ export function renderUses(result) {
       use.gate ? `封顶：${use.gate}` : '',
       ...use.items.map(item => `−${fmt(item.pts)} ${item.label}${item.unsure ? ' ?' : ''}${item.detail ? `：${item.detail}` : ''}${item.unsure ? `；? ${item.why}` : ''}`),
       use.items.length ? '' : use.why,
+      use.route ? `出口：${use.route}` : '',
       use.note,
       '100 起算；≥ 75 可以，50–74 看情况，< 50 不建议',
     ].filter(Boolean).join('\n');
@@ -464,10 +634,11 @@ export function renderUses(result) {
     const body = use.gate ? `<span class="use-why">${esc(use.gate)}</span>`
       : top.length ? `<ul class="use-items">${top.map(item => `<li><b>−${fmt(item.pts)}</b><span>${esc(item.label)}${item.unsure ? QMARK : ''}</span></li>`).join('')}</ul>`
         : `<span class="use-why">${esc(use.why)}</span>`;
-    return `<div class="use lv-${use.level}" tabindex="0" data-tip="${esc(tip)}">
+    return `<div class="use lv-${use.level}" tabindex="0" data-focus-key="use:${esc(id)}" data-tip="${esc(tip)}">
       <div class="use-head"><span class="use-name">${esc(name)}</span><span class="use-badge"><strong>${use.score}</strong>${esc(USE_LEVEL[use.level])}</span></div>
       ${gauge(use.score, { label: `${name} ${use.score} 分` })}
       ${body}
+      ${use.route ? `<span class="use-route">${icon('info')}${ipText(use.route)}</span>` : ''}
     </div>`;
   }).join('');
 }
@@ -479,6 +650,7 @@ export function renderLive(run, result, egress, view) {
   section.hidden = !run.self;
   if (!run.self) return;
   const p = run.probes;
+  const s = result.summary;
   const lv = key => result.live[key] || (p[key]?.status === 'error' ? 'none' : p[key] ? 'info' : 'pending');
   const tiles = [];
   const w = p.webrtc;
@@ -490,13 +662,21 @@ export function renderLive(run, result, egress, view) {
   tiles.push({ label: 'TCP 连接', level: lv('tcp'), value: !t ? '检测中' : t.status !== 'ok' ? '失败' : t.relay ? '像代理转发' : t.osMismatch ? '系统不一致' : '直连特征', sub: t?.status === 'ok' ? `SYN ≈ ${esc(t.tcpOS)}${t.uaOS ? ` · UA ${esc(t.uaOS)}` : ''}` : esc(t?.error || ''), pts: itemPts(result, 'tcp'), title: t?.summary });
   const env = p.env;
   const tzLevel = result.live.tz || 'none';
-  tiles.push({ label: '时区', level: tzLevel, value: tzLevel === 'warn' ? '与 IP 不符' : tzLevel === 'good' ? '一致' : '—', sub: env ? `${esc(env.tz.zone || '')} ${formatOffset(env.tz.offset)}` : '', pts: itemPts(result, 'tz') });
-  tiles.push({ label: '语言', level: result.live.lang || 'none', value: result.live.lang === 'warn' ? '与地区不符' : result.live.lang === 'good' ? '匹配' : '—', sub: env ? esc(env.lang.languages.slice(0, 2).join(', ')) : '', pts: itemPts(result, 'lang') });
+  tiles.push({ label: '时区', level: tzLevel, value: tzLevel === 'warn' ? '与 IP 不符' : tzLevel === 'good' ? '一致' : '—', sub: env ? `${esc(env.tz.zone || '')} ${formatOffset(env.tz.offset)}` : '', pts: itemPts(result, 'tz'),
+    title: env && tzLevel !== 'none' ? `时区：浏览器的时区和 IP 所在地的时区是否一致\n浏览器：${env.tz.zone || '未知'} ${formatOffset(env.tz.offset)}\nIP 所在地：${s.ipTimezone} ${formatOffset(s.ipOffset)}（取自地理库）` : '' });
+  tiles.push({ label: '语言', level: result.live.lang || 'none', value: result.live.lang === 'warn' ? '与地区不符' : result.live.lang === 'good' ? '匹配' : '—', sub: env ? esc(env.lang.languages.slice(0, 2).join(', ')) : '', pts: itemPts(result, 'lang'),
+    title: env && result.live.lang ? `语言：浏览器的语言是否在 IP 所在国家常用\n浏览器语言：${env.lang.languages.join(', ')}\n${countryName(s.country)}常用语言：${s.countryLangs.join(', ')}` : '' });
   const v6 = p.ipv6Classified;
   tiles.push({ label: 'IPv6', level: lv('ipv6'), value: !v6 ? '检测中' : !v6.address ? '无 IPv6' : v6.mismatch ? '绕过代理' : '一致', sub: v6?.address && !v6.isTarget ? `${flag(v6.country)}${esc(v6.org || '')}` : '', pts: itemPts(result, 'ipv6'), title: v6?.summary });
   const tr = p.trace;
   tiles.push({ label: 'Cloudflare', level: tr ? (tr.warp !== 'off' ? 'bad' : 'good') : 'none', value: tr ? (tr.warp !== 'off' ? `WARP ${esc(tr.warp)}` : 'WARP 未开启') : '—', sub: tr ? `节点 ${esc(tr.colo || '—')} · ${esc(tr.http || '')}` : '', title: tr ? `Cloudflare 认为你在 ${tr.loc}；接入节点 ${tr.colo}` : '' });
-  tiles.push({ label: '出口一致性', level: result.live.egress || 'none', value: egress ? (egress.split ? '多出口' : egress.domesticDiffers ? '国内外分流' : '单一出口') : '检测中', sub: egress ? `${egress.ips.length} 个地址` : '', pts: itemPts(result, 'egress'), title: egress?.summary });
+  const mixedNames = (egress?.services || []).filter(service => service.mixed).map(service => service.name);
+  tiles.push({
+    label: '出口一致性', level: result.live.egress || 'none',
+    value: egress ? (egress.split ? '多出口' : mixedNames.length ? '服务内多出口' : egress.routed ? '按站点分流' : egress.domesticDiffers ? '国内外分流' : '单一出口') : '检测中',
+    sub: egress ? `${egress.ips.length} 个地址${mixedNames.length ? ` · ${mixedNames.join('、')}` : ''}` : '', pts: itemPts(result, 'egress'),
+    title: egress ? [egress.summary, ...(egress.services || []).filter(service => service.status === 'ok').map(service => `${service.name}：${service.exits.join('、')}${service.countries.length ? `（${service.countries.join('/')}）` : ''}`)].join('\n') : '',
+  });
   $('live').innerHTML = tiles.map(tile).join('');
   renderCaptcha(run, result);
 }
@@ -557,7 +737,7 @@ export function renderASN(run, result) {
       ${row('ASN 注册', a.regDate ? `${esc(a.regDate.slice(0, 10))}${a.asCountry ? ` · ${flag(a.asCountry)}${esc(a.asCountry)}` : ''}` : '—')}
       ${row('RPKI', a.rpki ? `<span class="pill pill-${a.rpki === 'valid' ? 'good' : a.rpki === 'invalid' ? 'bad' : 'muted'}">${esc(a.rpki)}</span>` : '—')}
       ${row('ASN 信誉', asnRepTag(run, result))}
-      ${row('人机流量', result.checks.bots.bot !== null ? `<span class="tile-gauge" tabindex="0" data-tip="人机流量：Cloudflare Radar 统计的 AS${a.asn} HTTP 请求里人类与机器的比例">${splitBar(result.checks.bots.human, result.checks.bots.bot)}${botBadge(result.checks.bots.level)}</span>` : '<span class="muted">未配置 Radar</span>')}
+      ${row('人机流量', result.checks.bots.bot !== null ? `<span class="tile-gauge" tabindex="0" data-focus-key="asn-bots" data-tip="人机流量：Cloudflare Radar 统计的 AS${a.asn} HTTP 请求里人类与机器的比例">${splitBar(result.checks.bots.human, result.checks.bots.bot)}${botBadge(result.checks.bots.level)}</span>` : '<span class="muted">未配置 Radar</span>')}
       ${row('所在网段', prefix ? `<span class="mono">${ipText(prefix)}</span>` : '—')}
       ${row('登记信息', rdap ? `${esc(rdap.netname || '')} · ${esc(rdap.orgName || '')}${rdap.regDate ? ` · ${esc(rdap.regDate.slice(0, 10))}` : ''}` : '—')}
       ${row('租赁判断', a.lease ? (leaseTag(result) || '<span class="pill pill-good">未见租赁特征</span>') + (a.lease.reasons.length ? ` <span class="muted small">${esc(a.lease.reasons.join('；'))}</span>` : '') : '—')}
@@ -632,14 +812,14 @@ function typeCell(record, field, id) {
   if (!record || record.status === 'pending') return `<span class="ut ut-pending">${icon('pending')}等待返回</span>`;
   if (record.status !== 'ok') {
     const reason = record.webLookup?.error || record.error || '请求失败';
-    return `<button type="button" class="ut ut-off lookup-cell" data-lookup-details data-tip="${esc(reason)}">${lookupLabel(record.webLookup || record)}</button>`;
+    return `<button type="button" class="ut ut-off lookup-cell" data-lookup-details data-focus-key="type:${esc(id)}:${field}" data-tip="${esc(reason)}">${lookupLabel(record.webLookup || record)}</button>`;
   }
   if (field === 'companyType' && !GIVES_COMPANY.has(id) && !record.data.companyType) return '<span class="muted">—</span>';
   const value = record.data[field];
-  if (!value) return `<span class="ut ut-unknown" tabindex="0" data-tip="${esc([field === 'usageType' ? '这个来源没有给出明确的使用类型' : '这个来源没有给出公司类型',record.webLookup?.error || (record.webLookup?.status === 'ok' ? '官方网页已读取' : '')].filter(Boolean).join(' · '))}">${esc(field === 'usageType' && record.data.usageDetail || '未知')}</span>`;
+  if (!value) return `<span class="ut ut-unknown" tabindex="0" data-focus-key="type:${esc(id)}:${field}" data-tip="${esc([field === 'usageType' ? '这个来源没有给出明确的使用类型' : '这个来源没有给出公司类型',record.webLookup?.error || (record.webLookup?.status === 'ok' ? '官方网页已读取' : '')].filter(Boolean).join(' · '))}">${esc(field === 'usageType' && record.data.usageDetail || '未知')}</span>`;
   const via = record.data.importedFields?.includes(field) ? 'IPSuper' : record.data.webTypeFields?.includes(field) ? '官方网页' : field === 'usageType' ? record.data.usageVia : null;
   const hint = [SOURCES.find(source => source.id === id)?.name, UT_TIP[value], via && '补充来源：'+via].filter(Boolean).join('\n');
-  return `<span class="ut ut-${esc(value)}" tabindex="0" data-tip="${esc(hint)}">${esc(UT_LABEL[value] || value)}</span>`;
+  return `<span class="ut ut-${esc(value)}" tabindex="0" data-focus-key="type:${esc(id)}:${field}" data-tip="${esc(hint)}">${esc(UT_LABEL[value] || value)}</span>`;
 }
 
 export function renderTypes(run) {
@@ -662,7 +842,7 @@ export function renderTypes(run) {
     <tbody>
       <tr><th scope="row">使用类型</th>${ids.map(id => `<td>${markClash(typeCell(run.sources[id], 'usageType', id), run.sources[id], 'usageType', run)}</td>`).join('')}</tr>
       <tr><th scope="row">公司类型</th>${ids.map(id => `<td>${markClash(typeCell(run.sources[id], 'companyType', id), run.sources[id], 'companyType', run)}</td>`).join('')}</tr>
-      ${run.chrome?.version ? `<tr class="chrome-type-row"><th scope="row">插件</th>${ids.map(id=>{const row=run.chrome.rows[id];const failed=row?.status === 'error' && !row.challenge && run.chrome.retry;const retry=failed && chromeCanRetry(run.chrome.version);const tip=row ? lookupDetail(row)+(retry ? ' · 点击重新读取' : failed ? ` · 更新插件至 v${HELPER_FEATURES.retry} 后可点击重试` : '') : run.chrome.active ? '排队中' : '此版本插件未返回该来源';return `<td><button type="button" class="lookup-cell ${row?.status === 'ok' ? 'lookup-ok' : row?.challenge ? 'lookup-wait' : retry ? 'lookup-retry' : ''}" ${retry ? `data-chrome-retry="${esc(id)}"` : 'data-lookup-details'} data-tip="${esc(tip)}" aria-label="${esc((PAGE_PROVIDERS[id]?.name || id)+(retry ? ' 插件重新读取' : ' 插件查询详情'))}">${row ? lookupLabel(row) : run.chrome.active ? '排队' : '未返回'}</button></td>`;}).join('')}</tr>` : ''}
+      ${run.chrome?.version ? `<tr class="chrome-type-row"><th scope="row">插件</th>${ids.map(id=>{const row=run.chrome.rows[id];const failed=row?.status === 'error' && !row.challenge && run.chrome.retry;const retry=failed && chromeCanRetry(run.chrome.version);const tip=row ? lookupDetail(row)+(retry ? ' · 点击重新读取' : failed ? ` · 更新插件至 v${HELPER_FEATURES.retry} 后可点击重试` : '') : run.chrome.active ? '排队中' : '此版本插件未返回该来源';return `<td><button type="button" class="lookup-cell ${row?.status === 'ok' ? 'lookup-ok' : row?.challenge ? 'lookup-wait' : retry ? 'lookup-retry' : ''}" ${retry ? `data-chrome-retry="${esc(id)}"` : 'data-lookup-details'} data-focus-key="chrome:${esc(id)}" data-tip="${esc(tip)}" aria-label="${esc((PAGE_PROVIDERS[id]?.name || id)+(retry ? ' 插件重新读取' : ' 插件查询详情'))}">${row ? lookupLabel(row) : run.chrome.active ? '排队' : '未返回'}</button></td>`;}).join('')}</tr>` : ''}
     </tbody></table>
     <p class="muted small type-summary">使用：${esc(tally('usageType'))} · 公司：${esc(tally('companyType'))}${filled.length ? ` · 补充 ${filled.length} 项` : ''}</p>`;
   renderLookupStatus(run);
@@ -749,10 +929,10 @@ export function renderGeo(run, result) {
       const tags = Object.entries(d.flags || {}).filter(([, value]) => value === true).map(([key]) => ({ vpn: 'VPN', proxy: '代理', tor: 'Tor', hosting: '机房', relay: '中继', abuser: '滥用', crawler: '爬虫', mobile: '移动', bogon: 'Bogon' })[key]);
       if (d.type && !tags.includes(TYPE_LABEL[d.type])) tags.unshift(TYPE_LABEL[d.type] || d.type);
       return `<tr class="${d.country && consensus && d.country !== consensus ? 'differs' : ''}">
-        <td><a href="${esc(source.site(run.ip))}" target="_blank" rel="noopener noreferrer"${d.sourceNote ? ` data-tip="${esc(d.sourceNote)}"` : ''}>${esc(source.name)}</a></td>
+        <td><a href="${esc(source.site(run.ip))}" target="_blank" rel="noopener noreferrer"${d.sourceNote ? ` data-focus-key="geo-note:${esc(source.id)}" data-tip="${esc(d.sourceNote)}"` : ''}>${esc(source.name)}</a></td>
         <td>${d.country ? `${flag(d.country)}${esc(d.country)}${d.city ? ` · ${esc(d.city)}` : ''}` : '—'}</td>
         <td>${d.asn ? `AS${d.asn}` : '—'}</td><td class="org">${esc(d.org || '—')}</td>
-        <td>${tags.map(tag => `<span class="mini" tabindex="0" data-tip="${esc(`${source.name} 把这个 IP 标为「${tag}」`)}">${esc(tag)}</span>`).join('') || '<span class="muted">—</span>'}</td></tr>`;
+        <td>${tags.map(tag => `<span class="mini" tabindex="0" data-focus-key="geo:${esc(source.id)}:${esc(tag)}" data-tip="${esc(`${source.name} 把这个 IP 标为「${tag}」`)}">${esc(tag)}</span>`).join('') || '<span class="muted">—</span>'}</td></tr>`;
     }).join('')}</tbody></table>` : '<p class="muted">等待来源返回…</p>';
 }
 
@@ -780,6 +960,7 @@ function sourceValue(id, d) {
       return `${category} · Beta${d.spamhausListed === true ? ' · Spamhaus 标记' : ''}`;
     }
     case 'netcoffee': return (d.geoSources || []).map(r => r.id+' '+(r.city || r.country || '未知')).join(' · ') || '聚合查询';
+    case 'vpndetection': return [d.country, d.asn && `AS${d.asn}`, d.org, d.asnType && `ASN 类型 ${d.asnType}`, d.prefix, d.tz, d.flags?.bogon === true && '保留地址'].filter(Boolean).join(' · ');
     case 'netatlas': return [d.asn ? `AS${d.asn}` : '', d.prefix, d.city ? `${d.locationDatabase ? 'DB-IP' : '位置'} ${d.city}` : ''].filter(Boolean).join(' · ');
     case 'ipapimirror': return [d.country, d.usageType ? UT_LABEL[d.usageType] : '', '公开接口补充', d.cached ? '来源缓存' : ''].filter(Boolean).join(' · ');
     default: {
@@ -803,6 +984,11 @@ function sourceTone(id, d, run) {
   const f = d.flags || {};
   const consensus = run.result?.summary?.country;
   switch (id) {
+    case 'vpndetection':
+      if (f.tor || f.vpn || f.relay) break;
+      if (f.bogon === true) return tone('info', '保留地址');
+      return [f.vpn, f.tor, f.relay].every(value => value === false)
+        ? tone('good', '未检出 VPN、Tor 或中继') : tone('info', '匿名标记不全');
     case 'sfs': return d.appears ? tone('bad', '垃圾注册') : tone('good', '无记录');
     case 'onionoo': return f.tor ? tone('bad', 'Tor 出口') : d.torRelay ? tone('warn', 'Tor 中继') : tone('good', '非 Tor');
     case 'otx': return d.benign ? tone('good', '白名单') : d.pulses >= 3 ? tone('bad', '多份报告') : d.pulses ? tone('warn', '有报告') : tone('good', '无报告');
@@ -851,12 +1037,12 @@ function listTone(item, def) {
   return tone(n && ['attack', 'spam', 'proxy'].includes(def.kind) && (n.whole || n.ips?.length) ? 'warn' : 'good');
 }
 
-function chip({ name, site, status, value, ms, error, note, tone: verdict }) {
+function chip({ key, name, site, status, value, ms, error, note, tone: verdict }) {
   const level = status === 'pending' ? 'pending' : status === 'skip' ? 'none' : status !== 'ok' ? 'off' : verdict.level;
   const label = status === 'ok' ? verdict.label : '';
   const tip = [name, error || value || '', status === 'ok' ? `结论：${label || TONE_WORD[level]}` : '', note || '', '点击打开该来源的查询页 ↗'];
   const foot = (label ? `<span class="src-tag">${esc(label)}</span>` : '') + (status === 'ok' && typeof ms === 'number' ? `<span class="src-ms">${ms} ms</span>` : '');
-  return `<a class="src src-${level}" href="${esc(site)}" target="_blank" rel="noopener noreferrer" data-tip="${esc(tip.filter(Boolean).join('\n'))}">
+  return `<a class="src src-${level}" data-focus-key="${esc(key)}" href="${esc(site)}" target="_blank" rel="noopener noreferrer" data-tip="${esc(tip.filter(Boolean).join('\n'))}">
     <span class="src-head">${icon(level === 'off' ? 'none' : level)}<span class="src-name">${esc(name)}</span>${GO}</span>
     <span class="src-val">${status === 'ok' ? ipText(value || '✓') : status === 'pending' ? '等待返回' : esc(error || '不可用')}</span>
     ${foot ? `<span class="src-foot">${foot}</span>` : ''}
@@ -879,15 +1065,15 @@ export function renderSources(run) {
     const record = run.sources[source.id];
     const verdict = record.status === 'ok' ? sourceTone(source.id, record.data, run) : tone('none');
     if (record.status === 'ok') verdicts[source.id] = verdict;
-    return { name: source.name, site: source.site(run.ip), status: record.status, value: sourceValue(source.id, record.data), ms: record.ms, error: record.error, note: record.data?.sourceNote, tone: verdict };
+    return { key: `source:${source.id}`, name: source.name, site: source.site(run.ip), status: record.status, value: sourceValue(source.id, record.data), ms: record.ms, error: record.error, note: record.data?.sourceNote, tone: verdict };
   })));
   html.push(sourceGroup('DNS 黑名单', run.dnsbl.map(item => {
     const def = DNSBLS.find(list => list.id === item.id);
-    return { name: def.name, site: def.site(run.ip), status: item.status, value: item.listed ? `收录 ${item.codes.join(' ')}` : '未收录', error: item.error, tone: tone(item.listed ? 'bad' : 'good') };
+    return { key: `dnsbl:${def.id}`, name: def.name, site: def.site(run.ip), status: item.status, value: item.listed ? `收录 ${item.codes.join(' ')}` : '未收录', error: item.error, tone: tone(item.listed ? 'bad' : 'good') };
   })));
   html.push(sourceGroup('威胁 / 机房 IP 列表', run.lists.map(item => {
     const def = CIDR_LISTS.find(list => list.id === item.id);
-    return { name: def.name, site: def.site(), status: item.status, value: listValue(item), error: item.error, tone: listTone(item, def) };
+    return { key: `list:${def.id}`, name: def.name, site: def.site(), status: item.status, value: listValue(item), error: item.error, tone: listTone(item, def) };
   })));
   $('sources').innerHTML = html.join('');
   // Cross-check links that are also sources carry the same colour.
@@ -928,7 +1114,7 @@ export function applyMask(on) {
   masked = on;
   document.querySelectorAll('.ipv').forEach(node => { node.textContent = on ? maskIP(node.dataset.ip) : node.dataset.ip; });
   document.querySelectorAll('.ipt').forEach(node => { node.textContent = scrub(node.dataset.raw); });
-  if (tipFor) tipNode.textContent = scrub(tipFor.dataset.tip);
+  if (tipFor?.isConnected && tipFor.dataset.tip) setTipContent(tipFor.dataset.tip);
   const input = $('ip-input');
   input.classList.toggle('is-masked', masked && Boolean(input.value));
   $('mask-toggle').textContent = masked ? '显示 IP' : '隐藏 IP';
